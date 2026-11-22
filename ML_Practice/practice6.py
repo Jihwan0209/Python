@@ -37,17 +37,52 @@ def objective( trial ) :
     cv_r2_scores= [ ]
     best_iterations = [ ]
     for train_idx , val_idx in cv.split( X_train , Y_train ) :
-        
+        X_tr, X_val = X_train.iloc[ train_idx ] , X_train.iloc[ val_idx ]
+        Y_tr, Y_val = Y_train.iloc[ train_idx ] , Y_train.iloc[ val_idx ]
+        model = LGBMRegressor(
+            n_estimators=1000,
+            learning_rate=trial.suggest_float( 'learning_rate' , 0.01 , 0.1 ) ,
+            num_leaves=trial.suggest_int( 'num_leaves' , 10 , 30 ) ,
+            max_depth=trial.suggest_int( 'max_depth' , 3 , 10 ) ,
+            min_child_samples=trial.suggest_int( 'min_child_samples' , 10 , 50 ) ,
+            subsample=trial.suggest_float( 'subsample' , 0.6 , 1.0 ) ,
+            subsample_freq=1, verbose=-1, random_state=42, n_jobs=-1 ,
+            colsample_bytree=trial.suggest_float( 'colsample_bytree' , 0.6 , 1.0 ) ,
+        )
+        model.fit( X_tr , Y_tr , eval_set=[ (X_val , Y_val) ] ,
+                  callbacks=[ early_stopping( stopping_rounds=30 , verbose=False ) ] )
+        r2 = model.score( X_val , Y_val )
+        cv_r2_scores.append( r2 )
+        best_iterations.append( model.best_iteration_ )
+    trial.set_user_attr( 'best_n_estimators' , int( np.mean( best_iterations ) ) )
+    return np.mean( cv_r2_scores )
 # [단계 4] 베이지안 최적화(TPE) 수행 및 최적 하이퍼파라미터 도출
 # 1. optuna.samplers.TPESampler(seed=42)를 적용해 direction='maximize' 기준의 study 객체를 생성하세요.
 # 2. study.optimize()를 실행하여 목표 성능(R2 85% 이상)에 도달할 수 있도록 적절한 시도 횟수(n_trials)만큼 튜닝을 수행하세요.
 # 3. 도출된 최적 하이퍼파라미터(study.best_params)와 사용자 속성에서 추출한 자동 산출 최적 트리 개수(study.best_trial.user_attrs['best_n_estimators'])를 출력하세요.
-#
+sampler = optuna.samplers.TPESampler( seed=42 )
+study = optuna.create_study( direction='maximize' , sampler=sampler )
+study.optimize( objective , n_trials=30 )
+print( '최적 하이퍼파라미터:' , study.best_params )
+optimal_n_estimators = study.best_trial.user_attrs['best_n_estimators']
+print( '최적 트리수:' , optimal_n_estimators )
 # [단계 5] 최종 모델 학습 및 회귀 성능·특성 중요도 평가
 # 1. 도출된 최적 파라미터(study.best_params)와 n_estimators=optimal_n_estimators를 적용한 최종 LGBMRegressor를 생성하고 전체 X_train, Y_train으로 학습(fit)시키세요.
 # 2. Train R2 점수와 Test R2 점수를 각각 산출하여 출력하고, Test R2 점수가 0.85 이상인지 확인하세요.
 # 3. 최종 모델이 학습한 특성 이름(feature_names_in_)과 특성 중요도(feature_importances_)를 출력하여 주요 영향 변수를 확인하세요.
-#
+final_model = LGBMRegressor(
+    random_state=42, verbose=-1, n_jobs=-1,
+    **study.best_params,
+    n_estimators=optimal_n_estimators
+)
+final_model.fit( X_train , Y_train )
+train_r2 = final_model.score( X_train , Y_train )
+test_r2 = final_model.score( X_test , Y_test )
+print( 'train r2:' , train_r2 )
+print( 'test r2:' , test_r2 )
+print( 'test r2 0.85 이상:' , test_r2 >= 0.85 )
+print( final_model.feature_names_in_ )
+print( final_model.feature_importances_ )
 # [단계 6] 모델 직렬화(저장/불러오기) 및 신규 고객 데이터 실시간 추론
 # 1. joblib.dump를 사용하여 최적화된 최종 모델을 './lgbm_insurance_model.pkl'로 저장하고, joblib.load로 다시 불러오세요.
 # 2. 신규 고객 2명의 원본 데이터(DataFrame)를 생성하세요:
@@ -55,3 +90,15 @@ def objective( trial ) :
 #  - 2번 고객: {'age': 52, 'bmi': 34.2, 'children': 2, 'sex': 'male', 'smoker': 'yes', 'region': 'southeast'}
 # 3. 범주형 카테고리 매핑 일치를 위해 신규 데이터의 cat_cols 컬럼 타입을 X_train[col].dtype과 동일하게 변환하세요.
 # 4. 불러온 모델의 predict()에 전달하여 1번 고객과 2번 고객의 예측 연간 의료비를 출력하세요.
+import joblib
+joblib.dump( final_model , './lgbm_insurance_model.pkl' )
+model = joblib.load( './lgbm_insurance_model.pkl' )
+new_customers = pd.DataFrame([
+    {'age': 28, 'bmi': 23.5, 'children': 0, 'sex': 'female', 'smoker': 'no', 'region': 'southwest'},
+    {'age': 52, 'bmi': 34.2, 'children': 2, 'sex': 'male', 'smoker': 'yes', 'region': 'southeast'}
+])
+for col in cat_cols:
+    new_customers[col] = new_customers[col].astype( X_train[col].dtype )
+preds = model.predict( new_customers )
+print( '1번 고객 예측 의료비:' , preds[0] )
+print( '2번 고객 예측 의료비:' , preds[1] )
